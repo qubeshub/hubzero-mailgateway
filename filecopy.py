@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 # @package      hubzero-mailgateway
 # @file         filecopy.py
 # @author       David Benham <dbenham@purdue.edu>
@@ -28,12 +28,12 @@
 # HUBzero is a registered trademark of HUBzero Foundation, LLC.
 #
 
-import sys
-sys.path.insert(1,"/usr/lib/python2.6/dist-packages")
+# Python 3 port. Copies a temp attachment into the web tree. Run via sudo as
+# the web user by processticketcomment.py / processsupportemail.py.
 
 import os
 import pwd
-import grp
+import sys
 import traceback
 
 try:
@@ -42,34 +42,32 @@ try:
 	# the sudo entry this command runs under more secure if no command
 	# line args are used, although it makes the whole process more
 	# convoluted
-	stdinString = sys.stdin.read()
-	inputArgs = stdinString.split()
+	inputArgs = sys.stdin.read().split()
 
 	if len(inputArgs) != 2:
-		sys.stderr.write("Error: Two Input file names need to be space deliminted on stdin")
-		exit(1)
-	else:
-		filename1 = inputArgs[0]
-		filename2 = inputArgs[1]
+		sys.stderr.write("Error: Two Input file names need to be space delimited on stdin")
+		sys.exit(1)
+
+	filename1 = inputArgs[0]
+	filename2 = inputArgs[1]
 
 	if filename1 != os.path.realpath(filename1):
 		sys.stderr.write("os.path.realpath check failed for " + filename1)
-		exit(1)
+		sys.exit(1)
 
 	if filename2 != os.path.realpath(filename2):
 		sys.stderr.write("os.path.realpath check failed for " + filename2)
-		exit(1)
+		sys.exit(1)
 
-	f1 = os.open(filename1, (os.O_NOFOLLOW))
+	f1 = os.open(filename1, os.O_RDONLY | os.O_NOFOLLOW)
 
 	d2 = os.path.dirname(filename2)
 
-	if d2:
-		if not os.path.exists(d2):
-			os.makedirs(d2)
-			os.chown(d2, pwd.getpwnam('www-data')[2], grp.getgrnam('www-data')[2] )
+	# we run as the web user, so new directories are already owned by it
+	if d2 and not os.path.exists(d2):
+		os.makedirs(d2)
 
-	f2 = os.open(filename2, (os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW))
+	f2 = os.open(filename2, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
 
 	# 64 MB limit per file (had to draw a line somewhere)
 	f1contents = os.read(f1, (2**26))
@@ -78,10 +76,12 @@ try:
 	os.close(f1)
 	os.close(f2)
 
-	sys.stdout.write("copy successful, filelength = " + str(len(f1contents)))
+	sys.stdout.write("copy successful, filelength = " + str(len(f1contents)) + ", user = " + pwd.getpwuid(os.getuid())[0])
 
-	exit(0)
+	sys.exit(0)
 
-except Exception, ex:
+except SystemExit:
+	raise
+except Exception as ex:
 	sys.stderr.write("\n Exception Encountered:\n" + str(ex) + "\n" + traceback.format_exc())
-	exit(1)
+	sys.exit(1)

@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 # @package      hubzero-mailgateway
 # @file         process_emailbounces.py
 # @author       David Benham <dbenham@purdue.edu>
@@ -28,28 +28,13 @@
 # HUBzero is a registered trademark of HUBzero Foundation, LLC.
 #
 
-import sys
-sys.path.insert(1,"/usr/lib/python2.6/dist-packages")
+# Python 3 port. exim pipes bounces sent to hubmail-bounces*@<hub> here; they
+# are recorded in jos_email_bounces.
 
-import base64
-import cgi
-import ConfigParser
-import datetime
-import email
-import errno
-import fcntl
-import mailproc
-import MySQLdb
-import os
 import re
-import smtplib
-import string
-import subprocess
 import sys
-import time
-import traceback
-from Crypto.Cipher import AES
-from struct import *
+
+import mailproc
 
 #=============================================================================
 # Main
@@ -60,79 +45,78 @@ mailproc.openlog()
 try:
 	# load config
 	mailproc.loadConfigurationValues()
-	
-	## read email into string
-	emailtext  = sys.stdin.read()
-	
-	## log the entire email	
-	mailproc.log("\nprocess_emailbounce.py\n")
+
+	## read email
+	emailbytes, emailtext = mailproc.readStdin()
+
+	## log the entire email
+	mailproc.log("\nprocess_emailbounces.py\n")
 	mailproc.log("\nRaw Incoming Email Start\n" + emailtext + "\nRaw Incoming Email End\n")
-	
+
 	## Grab text only version of email
-	emailbody, emailsubject, emailFromAddress, emailToAddress = mailproc.extractMessageFromEmail(emailtext)
-	
-	## send to spamc process to test for spam, pipe emailtext to child and get the stdout
-	mailproc.log("Length of emailtext=" + str(len(emailtext)))
+	emailbody, emailsubject, emailFromAddress, emailToAddress = mailproc.extractMessageFromEmail(emailbytes)
+
+	## send to spamc process to test for spam
+	mailproc.log("Length of emailtext=" + str(len(emailbytes)))
 	mailproc.log("Checking for spam...")
-	proc = subprocess.Popen("spamc", shell=False, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-	emailtext, spamcErrors = proc.communicate(emailtext)
-	
-	## check for spam, spamc will alter email by adding headers to it indicating spam liklihood	
+	emailtext = mailproc.asText(mailproc.spamCheck(emailbytes))
+
+	## check for spam, spamc will alter email by adding headers to it indicating spam likelihood
 	mailproc.log("\nStart spam checked email\n" + emailtext + "\nEnd Spam check\n")
-	
+
 	## Spamassassin will put this extended header in SPAM
 	match = re.search("X-Spam-Status: Yes", emailtext, flags=re.M | re.S)
-	
-	# chcek spam match
+
 	if match:
 		mailproc.log("\nRejected as SPAM, not processed\n")
 	else:
-		if emailbody is None:
+		if not emailbody:
 			emailbody = '<empty>'
-		
-		if emailsubject is None:
-			emailsubject = '<empty>'
-		
-		# we ended up in an infitinte loop once, 250k tickets gave birth to this check
-		if emailFromAddress != mailproc.mailfrom_email :
-			
-			## Do a database insert into the jos_email_bounces table
-			db = mailproc.db_connect()
-			cursor = db.cursor()
-			
-			# get component
-			component = re.search("X-Component: (.*)", emailbody, flags=re.M)
-			
-			# get component object 
-			componentObject = re.search("X-Component-Object: (.*)", emailbody, flags=re.M)
-			
-			# get component object id 
-			componentObjectId = re.search("X-Component-ObjectId: (.*)", emailbody, flags=re.M)
-			
-			# get who the message was intended for
-			realToAddress = re.search("To: (.*)", emailbody, flags=re.M)
-			
-			# build sql statement
-			sql =  "insert into jos_email_bounces "
-			sql += "(email, component, object, object_id, reason, date) "
-			sql += "values( %s, %s, %s, %s, %s, %s) "
-			
-			# Use parameters in the cursor for sql injection attack protection
-			data = (
-					realToAddress.group(1),
-					component.group(1),
-					componentObject.group(1),
-					componentObjectId.group(1),
+
+		# we ended up in an infinite loop once, 250k tickets gave birth to this check
+		if emailFromAddress != mailproc.mailfrom_email:
+
+			# The original message's headers are included in the body of the bounce.
+			# Search the whole message, since many bounces carry them as a
+			# message/rfc822 or text/rfc822-headers part rather than in text/plain.
+			def find(header):
+				m = re.search("^" + header + ": (.*)$", emailbody, flags=re.M) or re.search("^" + header + ": (.*)$", emailtext, flags=re.M)
+				return m.group(1).strip() if m else ''
+
+			component = find("X-Component")
+			componentObject = find("X-Component-Object")
+			componentObjectId = find("X-Component-ObjectId")
+			realToAddress = find("To")
+
+			if not component:
+				mailproc.log("No X-Component header found in bounce, not recording it")
+			else:
+				## Do a database insert into the jos_email_bounces table
+				db = mailproc.db_connect()
+				cursor = db.cursor()
+
+				sql =  "insert into jos_email_bounces "
+				sql += "(email, component, object, object_id, reason, date) "
+				sql += "values( %s, %s, %s, %s, %s, %s) "
+
+				data = (
+					realToAddress,
+					component,
+					componentObject,
+					componentObjectId,
 					emailbody,
 					mailproc.getCurrentTime()
 					)
-			
-			# insert record
-			cursor.execute (sql, data)
-			
-			# close database connection
-			db.close()
-except Exception, ex:
-	mailproc.log("\nException Encountered:\n" + str(ex) + "\n" + traceback.format_exc())			
+
+				cursor.execute(sql, data)
+				mailproc.log("Recorded bounce for " + realToAddress)
+
+				cursor.close()
+				db.close()
+
+except Exception as ex:
+	# don't bounce the bounce; log and exit 0
+	import traceback
+	mailproc.log("\nException Encountered:\n" + str(ex) + "\n" + traceback.format_exc())
 finally:
 	mailproc.closelog()

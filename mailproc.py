@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 # @package      hubzero-mailgateway
 # @file         mailproc.py
 # @author       David Benham <dbenham@purdue.edu>
@@ -28,44 +28,43 @@
 # HUBzero is a registered trademark of HUBzero Foundation, LLC.
 #
 
-import sys
-import os
-
-dist_packages = "/usr/lib/python%d.%d/dist-packages" % (sys.version_info[0], sys.version_info[1])
-
-if os.path.isdir(dist_packages):
-    sys.path.insert(1,dist_packages)
+# Python 3 port. Shared helpers for the hub mail gateway scripts, which exim
+# runs as pipe transports (see exim4/conf.d).
 
 import base64
-import cgi
-import ConfigParser
+import configparser
 import datetime
 import email
+import email.header
+import email.utils
 import errno
 import fcntl
-import grp
 import hashlib
-import hubzero.config.webconfig
-import MySQLdb
-import pprint
-import pwd
+import os
 import random
 import re
 import smtplib
-import stat
-import string
+import subprocess
 import sys
 import tempfile
 import time
 import traceback
-from Crypto.Cipher import AES
+from email.header import Header
 from email.mime.text import MIMEText
-from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
-from struct import *
+from struct import pack, unpack
+
+import MySQLdb
+
+try:
+	from Crypto.Cipher import AES
+except ImportError:
+	# Debian's python3-pycryptodome installs under the Cryptodome namespace
+	from Cryptodome.Cipher import AES
 
 logfile_name = "/var/log/exim4/hub-processed-mail.log"
 logfile = None
+logfilefd = -1
 
 # Global config values
 mysql_host = ''
@@ -73,8 +72,8 @@ mysql_user = ''
 mysql_password = ''
 mysql_db = ''
 email_token_current_version = ''
-email_token_encryption_key = ''
-email_token_encryption_iv = ''
+email_token_encryption_key = b''
+email_token_encryption_iv = b''
 hubLongURL = ''
 version = ''
 mailfrom_email = ''
@@ -82,67 +81,60 @@ mailfrom_name = ''
 site_name = ''
 hubShortURL = ''
 docroot = ''
+webuser = 'www-data'
+
+HUBZERO_CONF = '/etc/hubzero.conf'
+HUBMAIL_GW_CONF = '/etc/hubmail_gw.conf'
+
 
 """
-Load the configuration from php config file
+Load the configuration from /etc/hubzero.conf and the php config file /etc/hubmail_gw.conf
 """
 def loadConfigurationValues():
-	global mysql_host
-	global mysql_user
-	global mysql_password
-	global mysql_db
-	global email_token_current_version
-	global email_token_encryption_key
-	global email_token_encryption_iv
-	global email_version
-	global mailfrom_email
-	global mailfrom_name
-	global hubLongURL
-	global hubShortURL
-	global site_name
-	global docroot
+	global mysql_host, mysql_user, mysql_password, mysql_db
+	global email_token_current_version, email_token_encryption_key, email_token_encryption_iv
+	global mailfrom_email, mailfrom_name, hubLongURL, hubShortURL, site_name, docroot, webuser
 
 	data = {}
-	data['joomla'] = {}
-	data['hubzero'] = {}
-	config = ConfigParser.RawConfigParser()
-	config.read('/etc/hubzero.conf')
+	config = configparser.RawConfigParser()
+	config.read(HUBZERO_CONF)
 
-        # some sites have this lowercase, others in uppercase
-        try:
-                section = config.get('DEFAULT','site')
-        except ConfigParser.NoOptionError:
-                section = config.get('default','site')
+	# some sites have this lowercase, others in uppercase
+	section = config.defaults().get('site')
+	if section is None and config.has_option('default', 'site'):
+		section = config.get('default', 'site')
 
-	docroot = config.get(section, 'DocumentRoot')
+	docroot = config.get(section, 'documentroot').rstrip('/')
+	if config.has_option(section, 'webuser'):
+		webuser = config.get(section, 'webuser')
 
 	## Load the entire file contents
-	file_read = open('/etc/hubmail_gw.conf',"r")
-	contents = file_read.read()
-	file_read.close()
+	with open(HUBMAIL_GW_CONF, "r") as file_read:
+		contents = file_read.read()
 
-	## Dump all the var configuration values into arrays
-	for m in re.finditer("\s*[public|var]\s+\$([a-zA-Z-_0-9]+)\s*=\s*([a-zA-Z-_\ \*\'\"\.0-9,:\/@\^\!\_\#\&]+)\s*;", contents):
-		data['joomla'][m.group(1)] = m.group(2).strip(" \'\"\t")
+	## Dump all the var configuration values into a dictionary
+	for m in re.finditer(r"\s*(?:public|var)\s+\$([a-zA-Z_0-9-]+)\s*=\s*([a-zA-Z_ *'\".0-9,:/@^!#&-]+)\s*;", contents):
+		data[m.group(1)] = m.group(2).strip(" '\"\t")
 
 	## Rip out the stuff we care about and set some globals
-	mysql_host = data['joomla']['host']
-	mysql_user = data['joomla']['user']
-	mysql_password = data['joomla']['password']
-	mysql_db = data['joomla']['db']
-	mailfrom_name = data['joomla']['fromname']
-	mailfrom_email = data['joomla']['mailfrom']
-	site_name = data['joomla']['sitename']
-	hubLongURL = data['joomla']['hubLongURL']
-	hubShortURL  = data['joomla']['hubShortURL']
+	mysql_host = data['host']
+	mysql_user = data['user']
+	mysql_password = data['password']
+	mysql_db = data['db']
+	mailfrom_name = data['fromname']
+	mailfrom_email = data['mailfrom']
+	site_name = data['sitename']
+	hubLongURL = data['hubLongURL']
+	hubShortURL = data['hubShortURL']
 
 	## Get the current version info and break it out
-	email_token_current_version = data['joomla']['email_token_current_version']
-	email_token_encryption_info = data['joomla']['email_token_encryption_info_v' + email_token_current_version]
+	email_token_current_version = data['email_token_current_version']
+	email_token_encryption_info = data['email_token_encryption_info_v' + email_token_current_version]
 
 	pass_iv = email_token_encryption_info.split(",")
-	email_token_encryption_key  = pass_iv[0]
-	email_token_encryption_iv = pass_iv[1]
+	email_token_encryption_key = pass_iv[0].strip().encode('ascii')
+	email_token_encryption_iv = pass_iv[1].strip().encode('ascii')
+
 
 """
 Get exclusive lock on the logfile, multiple instances of this code could run
@@ -154,28 +146,25 @@ def openlog():
 
 	start_time = time.time()
 
-	logfd = -1
-
-	## Aquire a lock to the logfd, spinlock till you get it
+	## Acquire a lock to the logfd, spinlock till you get it
 	while True:
 		try:
-			if os.path.exists(logfile_name):
-				logfilefd = os.open(logfile_name, os.O_APPEND | os.O_RDWR)
-				fcntl.flock(logfilefd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-			else:
-				logfilefd = os.open(logfile_name, os.O_CREAT | os.O_RDWR)
-				fcntl.flock(logfilefd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-			break;
+			logfilefd = os.open(logfile_name, os.O_CREAT | os.O_APPEND | os.O_RDWR, 0o640)
+			fcntl.flock(logfilefd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+			break
 
-		except (OSError, IOError), ex:
+		except (OSError, IOError) as ex:
 			if ex.errno != errno.EACCES and ex.errno != errno.EAGAIN:
 				raise
+			if logfilefd >= 0:
+				os.close(logfilefd)
+				logfilefd = -1
 			if (time.time() - start_time) >= 30:
 				raise Exception('Timeout waiting for logfd lock')
 			time.sleep(1)
 
 	## convert to more friendly file for use everywhere
-	logfile = os.fdopen(logfilefd, 'a')
+	logfile = os.fdopen(logfilefd, 'a', encoding='utf-8', errors='replace')
 
 
 """
@@ -183,7 +172,7 @@ Log a message.
 """
 def log(msg):
 	timestamp = "[" + time.asctime() + "] "
-	logfile.write(timestamp + msg + "\n")
+	logfile.write(timestamp + str(msg) + "\n")
 	logfile.flush()
 
 def closelog():
@@ -195,44 +184,103 @@ def closelog():
  Create database connection.
 """
 def db_connect():
-	for x in range(0,255):
+	for x in range(0, 255):
 		try:
-#			db = MySQLdb.connect(host=mysql_host, user=mysql_user, passwd=mysql_password, db=mysql_db)
-			db = MySQLdb.connect(charset='utf8', init_command='SET NAMES UTF8', host=mysql_host, user=mysql_user, passwd=mysql_password, db=mysql_db)
-			#log("db_connect finished on iteration %d" % x)
+			# MyISAM tables ignore transactions, but autocommit keeps writes from
+			# being rolled back if the tables are ever converted to InnoDB
+			db = MySQLdb.connect(charset='utf8mb4', host=mysql_host, user=mysql_user,
+				passwd=mysql_password, db=mysql_db, autocommit=True)
 			return db
 		except Exception as ex:
 			log("Exception in db_connect: \n" + str(ex) + "\n" + traceback.format_exc())
+			time.sleep(1)
 
-	time.sleep(1)
+	raise Exception('Unable to connect to database ' + mysql_db + ' on ' + mysql_host)
 
 
 """
  MySQL helpers
 """
-def mysql(c,cmd):
+def mysql(c, cmd):
 	try:
-		count = c.execute(cmd)
-		if c._warnings > 0:
+		c.execute(cmd)
+		if getattr(c, '_warnings', 0):
 			log("MySQL warning")
 			log("SQL was: %s" % cmd)
-			return c.fetchall()
-	except MySQLdb.MySQLError, (num, expl):
-		log("%s" % expl)
+		return c.fetchall()
+	except MySQLdb.MySQLError as e:
+		log("%s" % (e.args[1] if len(e.args) > 1 else e))
 		log("SQL was: %s" % cmd)
 		return ()
-	except:
+	except Exception:
 		log("Some other MySQL exception.")
 		log("SQL was: %s" % cmd)
 	return ()
 
-def mysql_act(c,cmd):
+def mysql_act(c, cmd):
 	try:
-		count = c.execute(cmd)
+		c.execute(cmd)
 		return ""
-	except MySQLdb.MySQLError, (num, expl):
-		return expl
+	except MySQLdb.MySQLError as e:
+		return e.args[1] if len(e.args) > 1 else str(e)
 
+
+"""
+ Run a message through spamc. spamc passes the message through unchanged
+ when spamd isn't running, and if spamc itself is missing we do the same.
+"""
+def spamCheck(emailbytes):
+	try:
+		proc = subprocess.Popen("spamc", shell=False, stdin=subprocess.PIPE,
+			stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+	except OSError:
+		log("spamc not found, skipping spam check")
+		return emailbytes
+
+	out, err = proc.communicate(emailbytes)
+	if not out:
+		log("spamc returned no output, using the original message")
+		return emailbytes
+	return out
+
+
+"""
+ Read the incoming message from stdin. Returns (bytes, text): bytes for the
+ email parser (keeps 8bit bodies and attachments intact), text for logging
+ and regex header checks.
+"""
+def readStdin():
+	emailbytes = sys.stdin.buffer.read()
+	return emailbytes, asText(emailbytes)
+
+def asText(b):
+	if isinstance(b, str):
+		return b
+	return b.decode('utf-8', 'replace')
+
+def parseMessage(emailText):
+	if isinstance(emailText, bytes):
+		return email.message_from_bytes(emailText)
+	return email.message_from_string(emailText)
+
+def decodeHeader(value):
+	if value is None:
+		return None
+	try:
+		return str(email.header.make_header(email.header.decode_header(str(value))))
+	except Exception:
+		return str(value)
+
+def _headerValue(s):
+	# encode non-ascii header values (subjects with group or post titles, etc.)
+	try:
+		s.encode('ascii')
+		return s
+	except UnicodeEncodeError:
+		return Header(s, 'utf-8')
+
+def _formatAddress(name, address):
+	return email.utils.formataddr((name, address), charset='utf-8')
 
 
 """
@@ -257,63 +305,38 @@ def mysql_act(c,cmd):
 def createEmailToken(version, action, userid, id):
 	INPUT_STRING_BLOCKSIZE = 8
 
-	# type 1 of this email token has two single bytes, followed by 3 ints and a two byte hex hash
-	# note most representations of this series is in hex, so you'll often have to double the values
-	# to get those
-	#
-	# 1     : describe the type of token (unencrypted)
-	# 2     : describe the type of token (unencrypted)
-	# 3-6   : userid of person who received email
-	# 7-10  : id
-	# 11-14 : timestamp of email (standard unix 32 bit timestamp)
-	# 15-16	: first two bytes of a SHA-1 hash of the unencrypted token
-	#
-	# FYI '>' is to ignore 4 byte int alignment
-
 	currentTime = time.time()
-	binaryString = pack(">III", int(userid), int(id), int(currentTime) )
+	binaryString = pack(">III", int(userid), int(id), int(currentTime))
 
-	# Hash the unencrypted version hex version of the binary string
+	# Hash the unencrypted hex version of the binary string
 	# Include the unencrypted version and action bytes as well
-	h = hashlib.sha1()
-	hashedString = base64.b16encode(pack(">B",int(version))) + base64.b16encode(pack(">B",int(action))) + base64.b16encode(binaryString)
-	h.update(hashedString.lower())
-	hash = h.hexdigest().lower()
+	prefix = (base64.b16encode(pack(">B", int(version))) + base64.b16encode(pack(">B", int(action)))).decode('ascii').lower()
+	hashedString = prefix + base64.b16encode(binaryString).decode('ascii').lower()
+	hash = hashlib.sha1(hashedString.encode('ascii')).hexdigest().lower()
 
-	binaryString = pack(">IIIH", int(userid), int(id), int(currentTime), int(hash[:4],16) )
+	binaryString = pack(">IIIH", int(userid), int(id), int(currentTime), int(hash[:4], 16))
 
-	# Add PKCS7 padding before encryption
-	pad = INPUT_STRING_BLOCKSIZE + 1 - (len(binaryString) % INPUT_STRING_BLOCKSIZE + 1)
-	binaryString += chr(pad) * pad
+	# Add PKCS7 padding before encryption (14 bytes + 2 bytes padding = one AES block)
+	pad = INPUT_STRING_BLOCKSIZE - (len(binaryString) % INPUT_STRING_BLOCKSIZE)
+	binaryString += bytes([pad]) * pad
 
 	# Do the encode
 	c = AES.new(email_token_encryption_key, AES.MODE_CBC, email_token_encryption_iv)
 	encoded = c.encrypt(binaryString)
-	emailToken = base64.b16encode(encoded).lower()
 
 	# Add the unencrypted version number and action (in hex)
-	emailToken = base64.b16encode(pack(">B",int(version))) + base64.b16encode(pack(">B",int(action))) + emailToken
-
-	return emailToken
+	return prefix + base64.b16encode(encoded).decode('ascii').lower()
 
 
 """
  Decryption routine for decoding the hub email token
  Returns a tuple:
 
- version(byte) action(byte) tokentype(byte) userid(int) id(int) timestamp(int)
+ version(byte) action(byte) userid(int) id(int) timestamp(int)
 
- Type 1 of this email token has two single bytes, followed by 3 ints and a two byte hex hash.
- Note: most representations of this string are in hex, so you'll often have to double the values
-
- 1     : describe the type of token (unencrypted)
- 2     : describe the type of token (unencrypted)
- 3-6   : userid of person who received email
- 7-10  : id
- 11-14 : timestamp of email (standard unix 32 bit timestamp)
- 15-16	: first two bytes of a SHA-1 hash of the unencrypted token
-
- FYI '>' is to ignore 4 byte int alignment when packing
+ The token is 2 unencrypted bytes followed by one AES block. PHP's
+ Hubzero\\Mail\\Token truncates its output to that first block, so only the
+ first 14 decrypted bytes (3 ints and the 2 byte checksum) are meaningful.
 """
 def decryptEmailToken(t):
 
@@ -324,38 +347,30 @@ def decryptEmailToken(t):
 	tokenType = t[2:4]
 
 	# token without the two unencrypted bytes (4 hex digits) at the beginning
-	inputCipherText = t[4:]
+	inputCipherText = base64.b16decode(t[4:36], True)
 
 	# Do the decode
 	c = AES.new(email_token_encryption_key, AES.MODE_CBC, email_token_encryption_iv)
-	inputCipherText = base64.b16decode(inputCipherText, True)
-	decoded = c.decrypt(inputCipherText)
+	decoded = c.decrypt(inputCipherText)[:14]
 
-	# strip off padding. Last hex character represents number of padding bytes (standard pkcs7 padding)
-	padding = decoded[-2] + decoded[-1]
-	decoded = decoded.rstrip(padding)
-	b16decoded = base64.b16encode(decoded)
-
-	# caluclate our hash of bytes 1-14 (include the version and tokenType bytes)
-	calculatedHash = b16decoded[-4:]
-	textToHash = str((version + tokenType + b16decoded)[:28]).lower()
-	h = hashlib.sha1()
-	h.update(textToHash)
-	hashValue = h.hexdigest()
+	# calculate our hash of bytes 1-14 (include the version and tokenType bytes)
+	textToHash = version + tokenType + base64.b16encode(decoded[:12]).decode('ascii').lower()
+	hashValue = hashlib.sha1(textToHash.encode('ascii')).hexdigest()
+	calculatedHash = base64.b16encode(decoded[12:14]).decode('ascii').lower()
 
 	# compare our hash values to determine validity
-	if calculatedHash.lower() != str(hashValue[:4]).lower():
-		raise Exception('Checksum error: ' + calculatedHash.lower() + " != " + str(hashValue[:4]).lower() + " s1:" + textToHash)
+	if calculatedHash != hashValue[:4]:
+		raise Exception('Checksum error: ' + calculatedHash + " != " + hashValue[:4] + " s1:" + textToHash)
 
 	userid, id, timestamp, hash = unpack(">iiiH", decoded)
 
 	# if the timestamp is too old, throw exception.
 	currenttime = time.time()
 	validseconds = 30*24*60*60
-	if (timestamp +validseconds < currenttime):
-		raise Exception('Token expired ' + str(currenttime-(timestamp + validseconds)) + " seconds ago" )
+	if (timestamp + validseconds < currenttime):
+		raise Exception('Token expired ' + str(currenttime - (timestamp + validseconds)) + " seconds ago")
 
-	return int(version), int(tokenType), userid, id, timestamp;
+	return int(version, 16), int(tokenType, 16), userid, id, timestamp
 
 
 """
@@ -366,76 +381,46 @@ def decryptEmailToken(t):
 """
 def extractMessageFromEmail(emailText):
 
-	msg = email.message_from_string(emailText)
-	textEmail = '<unknown>'
-	emailFromAddress = '<unknown>'
-	emailFromAddressRaw = msg['from']
-	emailTpAddress = '<unknown>'
-	emailToAddressRaw = msg['to']
+	msg = parseMessage(emailText)
 
-	####
-	##sys.stderr.write("\n\nemailText= " + emailText + "\n\n")
+	emailFromAddress = email.utils.parseaddr(msg['from'] or '')[1]
+	emailToAddress = email.utils.parseaddr(msg['to'] or '')[1]
+	textSubject = decodeHeader(msg['subject'])
 
-	emailFromAddressParsed = email.utils.parseaddr(emailFromAddressRaw)
-	emailFromAddress = emailFromAddressParsed[1]
-
-	emailToAddressParsed = email.utils.parseaddr(emailToAddressRaw)
-	emailToAddress = emailToAddressParsed[1]
-
-	textSubject = msg['subject']
-	#textSubject = email.header.decode_header(textSubject)
-
-	## Grab the text version of the email.
-	textEmail = u""
-	if msg.is_multipart():
-		htmlEmail = None
-		for part in msg.get_payload():
-
-			if part.get_content_charset() is None:
-				# We cannot know the character set, so return decoded "something"
-				text = part.get_payload(decode=True)
-				continue
-
-			charset = part.get_content_charset()
-
-			if part.get_content_type() == 'text/plain':
-				textEmail = unicode(part.get_payload(decode=True), str(charset), "ignore")
-
-			if part.get_content_type() == 'text/html':
-				html = unicode(part.get_payload(decode=True), str(charset), "ignore")
-
-	else:
-		charset = msg.get_content_charset()
-		textEmail = unicode(msg.get_payload(decode=True), str(charset), "ignore")
+	## Grab the text version of the email (walk() also covers nested multiparts,
+	## e.g. multipart/mixed > multipart/alternative > text/plain)
+	textEmail = ""
+	for part in msg.walk():
+		if part.is_multipart():
+			continue
+		if part.get_content_type() != 'text/plain' or part.get_filename():
+			continue
+		payload = part.get_payload(decode=True)
+		if payload is None:
+			continue
+		charset = part.get_content_charset() or 'utf-8'
+		try:
+			textEmail = payload.decode(charset, 'ignore')
+		except LookupError:
+			textEmail = payload.decode('utf-8', 'ignore')
+		break
 
 	return textEmail, textSubject, emailFromAddress, emailToAddress
 
 def getAttachments(emailText):
-	msg = email.message_from_string(emailText)
+	msg = parseMessage(emailText)
 	attachments = _getAttachments(msg)
 
 	return attachments
 
 
 def _getAttachments(msg_part):
-	"""return a list of lists. Each sublist in the list is a 2 element list with a filename followed by the 
-	text of the attachment
+	"""return a list of lists. Each sublist is [filename, content type, content bytes]
 	"""
-
-	acceptable = ['text/plain', 
-		'image/png',
-		'image/jpg',
-		'image/jpeg',
-		'image/gif',
-		'image/tiff',
-		'application/pdf',
-		'application/msword',
-		'application/vnd.openxmlformats-officedocument.wordprocessingml.document']
 
 	attachments = []
 
-	# i.e if message is not multipart, msg_part will simply return a string, no attachments
-	# in this case
+	# i.e if message is not multipart, there are no attachments
 	if not msg_part.is_multipart():
 		return attachments
 
@@ -447,8 +432,8 @@ def _getAttachments(msg_part):
 
 		if not filename:
 			continue
-	
-		attachments.append([filename.replace(" ","_"), m.get_content_type(), m.get_payload(decode=True)])
+
+		attachments.append([decodeHeader(filename).replace(" ", "_"), m.get_content_type(), m.get_payload(decode=True)])
 
 	return attachments
 
@@ -461,9 +446,8 @@ def saveAttachments(attachments, path):
 
 	#save files
 	for attach in attachments:
-		fob = open(path + '/' + attach[0], "w")
-		fob.write(attach[1])
-		fob.close()
+		with open(path + '/' + attach[0], "wb") as fob:
+			fob.write(attach[2])
 
 
 def saveAttachmentsToTempFiles(attachments):
@@ -486,19 +470,42 @@ def saveAttachmentsToTempFiles(attachments):
 
 		# create a unique temp file
 		fd, filename = tempfile.mkstemp(fileExtension, fileName + "-", tempdir)
-		f = os.fdopen(fd, "w")
-		f.write(a[2])
-		f.close()
+		with os.fdopen(fd, "wb") as f:
+			f.write(a[2] or b'')
 
-		# change temp file owner to www-data
-		os.chmod(filename, 0444)
-		#os.chown(filename, pwd.getpwnam('www-data')[2], -1)
+		os.chmod(filename, 0o444)
 
 		# Dump the complete temp filename into the attachments array for this entry, it will
-		# be a new third list element
+		# be a new fourth list element
 		a.append(filename)
 
 	return 1
+
+
+"""
+ Virus-scan a file with clamscan. Returns True if a virus was found.
+ clamscan isn't installed in development; log that and treat the file as clean.
+"""
+def virusDetected(filename):
+	try:
+		avProc = subprocess.Popen(["clamscan", "-i", "--no-summary", "--block-encrypted", filename],
+			shell=False, stdout=subprocess.PIPE)
+	except OSError:
+		log("clamscan not found, skipping virus scan of " + filename)
+		return False
+	avProc.communicate()
+	return avProc.returncode != 0
+
+
+"""
+ Copy a temp attachment into the web tree as the web user, via the sudo
+ enabled filecopy.py. Returns (returncode, stdout, stderr).
+"""
+def copyFileAsWebUser(source, dest):
+	fileCopyProc = subprocess.Popen(["sudo", "-u", webuser, "/usr/lib/hubzero/bin/mailproc/filecopy.py"],
+		shell=False, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+	pout, perr = fileCopyProc.communicate((source + " " + dest).encode('utf-8'))
+	return fileCopyProc.returncode, asText(pout), asText(perr)
 
 
 """
@@ -507,10 +514,8 @@ def saveAttachmentsToTempFiles(attachments):
 """
 def writeProcessedHeader(emailText):
 
-	msg = email.message_from_string(emailText)
-
 	## First blank line is the boundary between the header and body add our header there
-	rv = emailText.replace("\n\n", "\nX-HubTokenProcessed: 1\n\n" , 1)
+	rv = emailText.replace("\n\n", "\nX-HubTokenProcessed: 1\n\n", 1)
 
 	return rv
 
@@ -524,19 +529,11 @@ def sendEmail(toaddress, subject, messagetext, fromaddress = '', fromname = '', 
 	msg = MIMEMultipart()
 
 	## default from name and from address unless otherwise specified
-	if fromaddress:
-		if fromname:
-			msg['From'] = fromname + ' <' + fromaddress + '>'
-		else:
-			msg['From'] = mailfrom_name + ' <' + fromaddress + '>'
-	else:
-		if fromname:
-			msg['From'] = fromname + ' <' + mailfrom_email + '>'
-		else:
-			msg['From'] = mailfrom_name + ' <' + mailfrom_email + '>' # if neither is specified
-
-	msg['Subject'] = subject
+	msg['From'] = _formatAddress(fromname or mailfrom_name, fromaddress or mailfrom_email)
+	msg['Subject'] = _headerValue(subject)
 	msg['To'] = toaddress
+	msg['Date'] = email.utils.formatdate(localtime=True)
+	msg['Message-ID'] = email.utils.make_msgid(domain=hubShortURL or None)
 
 	if replytoaddress:
 		msg['Reply-to'] = replytoaddress
@@ -547,33 +544,28 @@ def sendEmail(toaddress, subject, messagetext, fromaddress = '', fromname = '', 
 	if additionalHeaders is not None:
 		for elem in additionalHeaders:
 			msg[elem] = additionalHeaders[elem]
-		
-	
+
 	msg.attach(textmsg)
 
-
-	# catch SMTPConnectorErrors with code of 421, these get 
+	# catch SMTPConnectorErrors with code of 421, these get
 	# thrown by conservatively set SMTP servers and the error is:
 	# 'Too many concurrent SMTP connections from this IP address; please try again later'
 	#
-	# This section will retry until sucessful
+	# This section will retry until successful
 	while True:
 		try:
 			server = smtplib.SMTP("localhost")
 
-			# Make the envelope's return-path different form the from address used in the email headers.
-			# This helps with bounce processsing, SMTP servers will (usually) send bounces to the
+			# Make the envelope's return-path different from the from address used in the email headers.
+			# This helps with bounce processing, SMTP servers will (usually) send bounces to the
 			# return-path address
-			if envelope_from:
-				server.sendmail(envelope_from, toaddress, msg.as_string())
-			else:
-				server.sendmail(mailfrom_email, toaddress, msg.as_string())
-                except smtplib.SMTPConnectError as e:
-                        if e[0] == 421:
-                                time.sleep(random.randrange(2,8))
-                                continue
+			server.sendmail(envelope_from or mailfrom_email, toaddress, msg.as_bytes())
+		except smtplib.SMTPConnectError as e:
+			if e.smtp_code == 421:
+				time.sleep(random.randrange(2, 8))
+				continue
+			raise
 		break
-
 
 	server.quit()
 
@@ -586,7 +578,7 @@ def sendEmail(toaddress, subject, messagetext, fromaddress = '', fromname = '', 
 """
 def cleanEmail(s):
 
-	replyDelimiterRegEx = r'(.*)(\~\!\~\!\~\!\~\!\~\!\~\!\~\!\~\!\~\!\~\!)(.*)'
+	replyDelimiterRegEx = r'(.*?)(\~\!\~\!\~\!\~\!\~\!\~\!\~\!\~\!\~\!\~\!)(.*)'
 	maxHeaderCheck = 15
 
 	# common headers, also, make sure they are close to the lhs of the line to be safe
@@ -608,33 +600,29 @@ def cleanEmail(s):
 		cleanedReplyList = []
 
 		# attempt to remove more junk, read email backwards to remove some reply headers
-		lineiterator = iter(reversed(reply.splitlines()))
 		firstLegitLineIndexFromEnd = 0
 		lc = 0
 
-		for line in lineiterator:
-			lc+=1
+		for line in reversed(reply.splitlines()):
+			lc += 1
 
 			# For the first 15 lines, first line that isn't header and isn't a blank line is the end of our legit email
 			if lc < maxHeaderCheck:
 				matchFound = False
 
 				for regex1 in RegExFilters:
-					tempMatch = re.search(regex1, line, re.S)
-
-					if tempMatch:
-						#print " match " + str(lc) + "@@" + regex1 + "@@ @@" + line + "@@"
+					if re.search(regex1, line, re.S):
 						matchFound = True
 						break
 
-				if not matchFound and line and firstLegitLineIndexFromEnd == 0:
+				if not matchFound and line.strip() and firstLegitLineIndexFromEnd == 0:
 					firstLegitLineIndexFromEnd = lc
 
 			# if we found the first legit line, append all remaining lines to a list to construct a clean email
 			if firstLegitLineIndexFromEnd != 0 or lc > maxHeaderCheck:
 				cleanedReplyList.append(line)
 
-		cleanedReplyList.reverse();
+		cleanedReplyList.reverse()
 		return '\n'.join(cleanedReplyList)
 
 	else:
@@ -652,61 +640,81 @@ def grabComponentParameter(componentName, parameterName):
 	sql  = "SELECT jc.`params` "
 	sql += "FROM jos_components jc "
 	sql += "WHERE jc.`name` = %s "
-	data = (componentName)
-	cursor.execute(sql, data)
+	cursor.execute(sql, (componentName,))
 	rs = cursor.fetchone()
-
-	if not rs:
-		return ""
-	else:
-		params = rs[0]
-
 	cursor.close()
+	db.close()
+
+	if not rs or not rs[0]:
+		return ""
 
 	# params are newline delimited
-	items = params.split("\n")
 	paramsDict = {}
-	for item in items:
+	for item in rs[0].split("\n"):
 
 		if "=" in item: # This prevents us from splitting a blank or misformatted line
 
 			# each parameter is in format parm=1234
-			key,value= item.split("=",1)
+			key, value = item.split("=", 1)
 
 			if len(key) > 1:
 				paramsDict[key] = value
 
-	if paramsDict.has_key(parameterName):
-		try:
-			return paramsDict[parameterName]
-		except:
-			return ""
-	else:
-		return ""
+	return paramsDict.get(parameterName, "")
 
 
+"""
+ CMS 2.x stores dates in UTC (pre-1.2 hubs used local time; no longer supported)
+"""
 def getCurrentTime():
-	# no better way to detect what date version is being used with
-	# a given hub installation: local time or UTC
+	return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
-	# get default site's doc root
-	defaultSite = hubzero.config.hubzerositeconfig.getHubDefaultSite()
-	wwwDocRoot = hubzero.config.hubzerositeconfig.getHubzeroConfigOption(defaultSite, 'documentroot')
 
-	# cms.php file has version info
-	fileName = wwwDocRoot + "/libraries/cms.php"
-	if os.path.isfile(wwwDocRoot + "/libraries/cms.php"):
+"""
+ Get the CMS version string from the document root (replaces hubzero-python's
+ hubzero.config.webconfig.getCMSversion)
+"""
+def getCMSversion(document_root = None):
+	document_root = (document_root or docroot).rstrip('/')
 
-		f = open(fileName, 'r')
-		fileText =  f.read()
+	candidates = [
+		(document_root + "/core/bootstrap/app.php", r"HVERSION['\"]+\s*,\s*['\"]+\s*(.*?)\s*['\"]+"),         # 2.2+
+		(document_root + "/core/bootstrap/version.php", r"HVERSION['\"]+\s*,\s*['\"]+\s*(.*?)\s*['\"]+"),     # 2.1.1
+		(document_root + "/vendor/hubzero/framework/src/Version/Version.php", r"VERSION\s*=\s*['\"]+\s*(.*?)\s*['\"]+"),
+		(document_root + "/core/libraries/cms.php", r"HVERSION['\"]+\s*,\s*['\"]+\s*(.*?)\s*['\"]+"),
+		(document_root + "/libraries/cms.php", r"HVERSION['\"]+\s*,\s*['\"]+\s*(.*?)\s*['\"]+"),
+	]
 
-		match = re.search(r"define\(.*'HVERSION'.*,.*1.2.0.*\);",  fileText)
-		if match is not None:
-			return datetime.datetime.now()
-		else:
-			# any value other than 1.2 means use the new format. Earlier than 1.2 didn't have$
-			return datetime.datetime.utcnow()
-	else:
-		# if file doesn't exist we know we're pre 1.2
-		return datetime.datetime.now()
+	for fileName, regex in candidates:
+		if os.path.isfile(fileName):
+			with open(fileName, 'r', errors='replace') as f:
+				m = re.search(regex, f.read(), re.MULTILINE)
+			if m:
+				return m.group(1)
 
+	return None
+
+
+"""
+ Compare dotted version strings, e.g. versionAtLeast("2.4.1", "1.2.2") -> True
+ (replaces distutils.version.StrictVersion, removed in Python 3.12)
+"""
+def versionAtLeast(v, minimum):
+	def parts(s):
+		return [int(p) for p in re.findall(r'\d+', s or '0')]
+	return parts(v) >= parts(minimum)
+
+
+"""
+ Log an exception from a gateway script's main body and exit 1. exim logs only
+ one line of a transport's stderr, so newlines are replaced with a literal \\n.
+"""
+def logExceptionAndExit(ex):
+	exceptionMsg = "\nException Encountered:\n" + str(ex) + "\n" + traceback.format_exc()
+	exceptionMsgNewlinesStripped = exceptionMsg.replace("\n", "\\n")
+	try:
+		log(exceptionMsgNewlinesStripped)
+	except Exception:
+		pass
+	sys.stderr.write(exceptionMsgNewlinesStripped)
+	sys.exit(1)
